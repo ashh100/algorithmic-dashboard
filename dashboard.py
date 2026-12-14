@@ -15,14 +15,19 @@ import data_engine
 # Must be first Streamlit call
 st.set_page_config(layout="wide", page_title="Market Terminal", initial_sidebar_state="expanded")
 
-# Initialize DB (Runs once)
-db.init_db()
-st.cache_data.clear()
+# Initialize DB (once per server process, not on every rerun)
+@st.cache_resource
+def _init_db_once():
+    db.init_db()
+    return True
+
+_init_db_once()
 
 # --- LOGIN GATE ---
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.username = ""
+    st.session_state.guest = False
 
 if not st.session_state.logged_in:
     st.markdown("""
@@ -41,6 +46,15 @@ if not st.session_state.logged_in:
     </div>
     """, unsafe_allow_html=True)
 
+    _, guest_col, _ = st.columns([1, 2, 1])
+    with guest_col:
+        if st.button("👀 Try as Guest — no sign-up needed", type="primary", use_container_width=True):
+            st.session_state.logged_in = True
+            st.session_state.guest = True
+            st.session_state.username = "guest"
+            st.rerun()
+        st.caption("Guests get every chart, indicator and the AI analyst. Log in to save a portfolio and watchlist.")
+
     tab_login, tab_register = st.tabs(["Login", "Register"])
 
     with tab_login:
@@ -51,6 +65,7 @@ if not st.session_state.logged_in:
             if submitted:
                 if db.verify_user(username, password):
                     st.session_state.logged_in = True
+                    st.session_state.guest = False
                     st.session_state.username = username.strip().lower()
                     st.rerun()
                 else:
@@ -72,7 +87,10 @@ if not st.session_state.logged_in:
                     else:
                         st.error(msg)
 
-    st.stop()  # Block everything below until logged in
+    st.stop()  # Block everything below until logged in or in guest mode
+
+IS_GUEST = st.session_state.get("guest", False)
+USER = st.session_state.username
 
 # --- BRIDGE FUNCTIONS ---
 
@@ -278,7 +296,7 @@ hr { border-color: #1e2533 !important; }
     padding-left: 8px;
     margin: 16px 0 10px 0;
 }
-.ai-card {
+.ai-card, .st-key-ai_card {
     background: #0d1117;
     border: 1px solid #1e2533;
     border-left: 3px solid #2962ff;
@@ -723,21 +741,38 @@ def get_ai_analysis(ticker, data, news_list):
     1. Trend (Bullish/Bearish/Neutral)
     2. One Key Reason
     3. Action (Buy/Sell/Wait)
+
+    Format: exactly three short markdown bullet points, one per item above, with the
+    label in bold. Under 120 words in total. No tables, no headings, no extra sections.
+    This is for beginners, so explain any indicator you mention in plain words.
     """
     payload = {
-        "model": "llama-3.3-70b-versatile",
+        # Groq retires models regularly (llama-3.3-70b-versatile is gone); override via secrets
+        "model": st.secrets.get("GROQ_MODEL", "openai/gpt-oss-120b"),
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.7
     }
 
     try:
-        response = requests.post(API_URL, headers=headers, json=payload)
+        response = requests.post(API_URL, headers=headers, json=payload, timeout=30)
+        if response.status_code == 401:
+            print("Groq API: 401 Unauthorized - GROQ_API_KEY is invalid or revoked", flush=True)
+            return "⚠️ The AI analyst is temporarily unavailable (API key rejected). Charts and indicators still work."
+        if response.status_code == 404:
+            print(f"Groq API: model not found - set GROQ_MODEL in secrets. {response.text[:300]}", flush=True)
+            return "⚠️ The AI analyst is temporarily unavailable (model retired). Charts and indicators still work."
+        if response.status_code == 429:
+            return "⚠️ The AI analyst is busy right now (rate limit reached). Please try again in a minute."
         if response.status_code != 200:
-             return f"API Error {response.status_code}: {response.text}"
+            print(f"Groq API error {response.status_code}: {response.text[:500]}", flush=True)
+            return f"⚠️ The AI analyst is temporarily unavailable (error {response.status_code})."
         result = response.json()
         return result['choices'][0]['message']['content']
+    except requests.exceptions.Timeout:
+        return "⚠️ The AI analyst took too long to respond. Please try again."
     except Exception as e:
-        return f"Connection Error: {str(e)}"
+        print(f"Groq API connection error: {e}", flush=True)
+        return "⚠️ Could not reach the AI analyst. Please try again later."
 
 # --- DATA FETCHING (FIXED) ---
 @st.cache_data(ttl=300) 
@@ -788,9 +823,11 @@ def get_stock_data(ticker, period):
 
 # --- SIDEBAR & CONTROLS ---
 st.sidebar.markdown('<div class="sidebar-brand">⬡ &nbsp;Terminal</div>', unsafe_allow_html=True)
-st.sidebar.markdown(f'<p style="font-size:10px;color:#6b7280;letter-spacing:1px;font-family:monospace;margin:0">USER · {st.session_state.username.upper()}</p>', unsafe_allow_html=True)
-if st.sidebar.button("Logout", use_container_width=True):
+_user_label = "GUEST" if IS_GUEST else USER.upper()
+st.sidebar.markdown(f'<p style="font-size:10px;color:#6b7280;letter-spacing:1px;font-family:monospace;margin:0">USER · {_user_label}</p>', unsafe_allow_html=True)
+if st.sidebar.button("Log in / Register" if IS_GUEST else "Logout", use_container_width=True):
     st.session_state.logged_in = False
+    st.session_state.guest = False
     st.session_state.username = ""
     st.rerun()
 
@@ -865,15 +902,20 @@ with st.sidebar.expander("Add Stock to Portfolio"):
     p_qty = st.number_input("Quantity", min_value=1, value=10)
     p_price = st.number_input("Avg Buy Price", min_value=0.0, value=0.0)
 
-    if st.sidebar.button("Add to Portfolio"):
-        db.add_stock(p_ticker, p_qty, p_price)
-        st.sidebar.success(f"Added {p_ticker}!")
-        st.rerun() # Refresh app to show new data
+    if st.sidebar.button("Add to Portfolio", disabled=IS_GUEST):
+        if p_ticker.strip() and p_price > 0:
+            db.add_stock(USER, p_ticker.strip().upper(), p_qty, p_price)
+            st.sidebar.success(f"Added {p_ticker}!")
+            st.rerun() # Refresh app to show new data
+        else:
+            st.sidebar.error("Enter a ticker and a buy price above 0.")
 
 # 2. Display Portfolio
-portfolio_df = db.get_portfolio()
+portfolio_df = db.get_portfolio(USER) if not IS_GUEST else pd.DataFrame()
 
-if not portfolio_df.empty:
+if IS_GUEST:
+    st.sidebar.info("🔒 Log in to save a portfolio.")
+elif not portfolio_df.empty:
     st.sidebar.write("### Your Holdings")
 
     # Calculate Current Value (Optional: Connects to your live data)
@@ -883,7 +925,7 @@ if not portfolio_df.empty:
     # Delete Button Logic
     stock_to_delete = st.sidebar.selectbox("Remove Stock", options=portfolio_df['ticker'])
     if st.sidebar.button("Delete Stock"):
-        db.delete_stock(stock_to_delete)
+        db.delete_stock(USER, stock_to_delete)
         st.sidebar.warning(f"Removed {stock_to_delete}")
         st.rerun()
 else:
@@ -942,7 +984,9 @@ if ticker:
                 news_headlines = get_stock_news(ticker)
                 analysis = get_ai_analysis(ticker, df, news_headlines)
                 st.markdown(f'<div class="section-label">AI Analyst · {ticker}</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="ai-card">{analysis}</div>', unsafe_allow_html=True)
+                # Render as real markdown (LLM output) inside a styled container
+                with st.container(key="ai_card"):
+                    st.markdown(analysis)
                 
                 with st.expander("📰 Read the News Headlines Used by AI"):
                     if not news_headlines:
@@ -1065,239 +1109,244 @@ if ticker:
         
         with tab4:
             st.subheader("💼 Portfolio Tracker")
-            
-            # --- FETCH DATA EARLY (Needed for both Manage & Display sections) ---
-            pf_df = db.get_portfolio()
-            
-            # --- SECTION 1: ADD NEW POSITION (Exact Old Layout) ---
-            with st.expander("➕ Add New Position", expanded=False):
-                st.caption("Step 1: Search & Select Stock")
-                
-                row1_1, row1_2 = st.columns(2)
-                with row1_1:
-                    pf_search = st.text_input("Search Ticker", placeholder="e.g. TCS", key="pf_add_search")
-                
-                chosen_ticker = None
-                with row1_2:
-                    if pf_search:
-                        results = search_tickers(pf_search) 
-                        if results:
-                            selected_label = st.selectbox("Select Stock", options=results.keys(), key="pf_add_select")
-                            chosen_ticker = results[selected_label]
-                        else:
-                            st.warning("No stocks found.")
-
-                # Auto-fill logic (Preserved)
-                if chosen_ticker:
-                    if 'last_pf_ticker' not in st.session_state: st.session_state.last_pf_ticker = None
-                    if st.session_state.last_pf_ticker != chosen_ticker:
-                        try:
-                            stock_info = yf.Ticker(chosen_ticker)
-                            try:
-                                default_price = stock_info.fast_info.last_price
-                            except:
-                                default_price = stock_info.history(period='1d')['Close'].iloc[-1]
-                        except:
-                            default_price = 0.0
-                        st.session_state.pf_ticker_input = chosen_ticker
-                        st.session_state.pf_price_input = float(default_price)
-                        st.session_state.last_pf_ticker = chosen_ticker
-
-                st.divider()
-                st.caption("Step 2: Confirm Details")
-
-                # Layout: Inputs + Button in one row (Preserved from your code)
-                c1, c2, c3, c4 = st.columns([2, 2, 2, 1])
-                with c1:
-                    new_ticker = st.text_input("Ticker Symbol", key="pf_ticker_input").upper()
-                with c2:
-                    new_qty = st.number_input("Quantity", min_value=1, value=10, key="pf_qty_input")
-                with c3:
-                    new_price = st.number_input("Avg Buy Price", min_value=0.0, format="%.2f", key="pf_price_input")
-                with c4:
-                    st.write("") 
-                    st.write("")
-                    if st.button("Add"):
-                        if new_ticker and new_price > 0:
-                            db.add_stock(new_ticker, new_qty, new_price)
-                            st.toast(f"Added {new_ticker}!", icon="✅")
-                            st.rerun()
-                        else:
-                            st.error("Invalid")
-        with tab5:
-            st.subheader("👀 My Watchlist")
-            
-            # --- SECTION 1: ADD TO WATCHLIST ---
-            with st.expander("➕ Add to Watchlist", expanded=False):
-                st.caption("Search & Select Stock to Monitor")
-                
-                row_w1, row_w2 = st.columns(2)
-                with row_w1:
-                    wl_search = st.text_input("Search Ticker", placeholder="e.g. INFY", key="wl_add_search")
-                
-                chosen_wl_ticker = None
-                with row_w2:
-                    if wl_search:
-                        results = search_tickers(wl_search) 
-                        if results:
-                            selected_label = st.selectbox("Select Stock", options=results.keys(), key="wl_add_select")
-                            chosen_wl_ticker = results[selected_label]
-                        else:
-                            st.warning("No stocks found.")
-                
-                if chosen_wl_ticker:
-                    if st.button("Add to Watchlist", type="primary"):
-                        db.add_to_watchlist(chosen_wl_ticker)
-                        st.success(f"Added {chosen_wl_ticker} to Watchlist!")
-                        st.rerun()
-
-            # --- SECTION 2: DISPLAY LIVE WATCHLIST ---
-            watchlist_tickers = db.get_watchlist()
-            
-            if not watchlist_tickers:
-                st.info("Your watchlist is empty. Search and add some stocks above to start tracking them!")
+            if IS_GUEST:
+                st.info("🔒 Log in or register to keep a personal portfolio. Guests can use every chart, indicator and the AI analyst.")
             else:
-                st.write("### Live Tracking")
+            
+                # --- FETCH DATA EARLY (Needed for both Manage & Display sections) ---
+                pf_df = db.get_portfolio(USER)
+            
+                # --- SECTION 1: ADD NEW POSITION (Exact Old Layout) ---
+                with st.expander("➕ Add New Position", expanded=False):
+                    st.caption("Step 1: Search & Select Stock")
                 
-                # Fetch quick live data for the grid
-                watch_data = []
-                with st.spinner("Fetching live prices..."):
-                    for t in watchlist_tickers:
-                        try:
-                            # Fetch last 2 days to calculate % change
-                            hist = yf.Ticker(t).history(period="2d")
-                            if not hist.empty:
-                                current_p = hist['Close'].iloc[-1]
-                                prev_p = hist['Close'].iloc[-2] if len(hist) > 1 else current_p
-                                pct_change = ((current_p - prev_p) / prev_p) * 100
-                                
-                                # Use formatting for clean display
-                                watch_data.append({
-                                    "Ticker": t, 
-                                    "LTP (₹)": f"{current_p:.2f}", 
-                                    "Change %": f"{pct_change:+.2f}%"
-                                })
-                        except Exception:
-                            watch_data.append({"Ticker": t, "LTP (₹)": "Error", "Change %": "Error"})
+                    row1_1, row1_2 = st.columns(2)
+                    with row1_1:
+                        pf_search = st.text_input("Search Ticker", placeholder="e.g. TCS", key="pf_add_search")
                 
-                # Render the Data Table
-                if watch_data:
-                    wl_df = pd.DataFrame(watch_data)
-                    # Pandas styling to color-code the % change (Green for positive, Red for negative)
-                    def color_change(val):
-                        if "Error" in str(val): return ''
-                        color = '#00e676' if '+' in str(val) else '#ff1744' if '-' in str(val) else 'white'
-                        return f'color: {color}'
-                    
-                    styled_df = wl_df.style.map(color_change, subset=['Change %'])
-                    st.dataframe(styled_df, use_container_width=True, hide_index=True)
-                
-                # --- SECTION 3: REMOVE FROM WATCHLIST ---
-                st.divider()
-                st.caption("Manage List")
-                col_rem1, col_rem2 = st.columns([3, 1])
-                with col_rem1:
-                    stock_to_remove = st.selectbox("Remove a stock", options=watchlist_tickers, key="wl_remove")
-                with col_rem2:
-                    st.write("") # Spacing to align with selectbox
-                    st.write("")
-                    if st.button("Delete"):
-                        db.remove_from_watchlist(stock_to_remove)
-                        st.warning(f"Removed {stock_to_remove} from Watchlist.")
-                        st.rerun()
-            # --- SECTION 2: MANAGE HOLDINGS (New Feature) ---
-            with st.expander("✏️ Manage Holdings (Edit / Delete)", expanded=False):
-                if not pf_df.empty:
-                    # 1. Select Stock
-                    stock_list = pf_df['ticker'].tolist()
-                    selected_stock = st.selectbox("Select Stock to Edit", stock_list, key="manage_select")
-                    
-                    # 2. Get Current Values
-                    current_row = pf_df[pf_df['ticker'] == selected_stock].iloc[0]
-                    cur_qty = int(current_row['quantity'])
-                    cur_price = float(current_row['avg_price'])
-                    
-                    # 3. Edit Form
-                    m1, m2, m3 = st.columns(3)
-                    with m1:
-                        edit_qty = st.number_input("New Quantity", min_value=1, value=cur_qty, key="edit_qty")
-                    with m2:
-                        edit_price = st.number_input("New Price", min_value=0.0, value=cur_price, format="%.2f", key="edit_price")
-                    with m3:
-                        st.write("")
-                        st.write("")
-                        if st.button("Update Position"):
-                            db.update_stock(selected_stock, edit_qty, edit_price)
-                            st.toast(f"Updated {selected_stock}!", icon="🔄")
-                            st.rerun()
+                    chosen_ticker = None
+                    with row1_2:
+                        if pf_search:
+                            results = search_tickers(pf_search) 
+                            if results:
+                                selected_label = st.selectbox("Select Stock", options=results.keys(), key="pf_add_select")
+                                chosen_ticker = results[selected_label]
+                            else:
+                                st.warning("No stocks found.")
 
-                    # 4. Single Delete Button
-                    if st.button(f"🗑️ Remove {selected_stock} Only", type="secondary"):
-                        db.delete_stock(selected_stock)
-                        st.rerun()
+                    # Auto-fill logic (Preserved)
+                    if chosen_ticker:
+                        if 'last_pf_ticker' not in st.session_state: st.session_state.last_pf_ticker = None
+                        if st.session_state.last_pf_ticker != chosen_ticker:
+                            try:
+                                stock_info = yf.Ticker(chosen_ticker)
+                                try:
+                                    default_price = stock_info.fast_info.last_price
+                                except:
+                                    default_price = stock_info.history(period='1d')['Close'].iloc[-1]
+                            except:
+                                default_price = 0.0
+                            st.session_state.pf_ticker_input = chosen_ticker
+                            st.session_state.pf_price_input = float(default_price)
+                            st.session_state.last_pf_ticker = chosen_ticker
+
+                    st.divider()
+                    st.caption("Step 2: Confirm Details")
+
+                    # Layout: Inputs + Button in one row (Preserved from your code)
+                    c1, c2, c3, c4 = st.columns([2, 2, 2, 1])
+                    with c1:
+                        new_ticker = st.text_input("Ticker Symbol", key="pf_ticker_input").upper()
+                    with c2:
+                        new_qty = st.number_input("Quantity", min_value=1, value=10, key="pf_qty_input")
+                    with c3:
+                        new_price = st.number_input("Avg Buy Price", min_value=0.0, format="%.2f", key="pf_price_input")
+                    with c4:
+                        st.write("") 
+                        st.write("")
+                        if st.button("Add"):
+                            if new_ticker and new_price > 0:
+                                db.add_stock(USER, new_ticker, new_qty, new_price)
+                                st.toast(f"Added {new_ticker}!", icon="✅")
+                                st.rerun()
+                            else:
+                                st.error("Invalid")
+                # --- SECTION 2: MANAGE HOLDINGS (New Feature) ---
+                with st.expander("✏️ Manage Holdings (Edit / Delete)", expanded=False):
+                    if not pf_df.empty:
+                        # 1. Select Stock
+                        stock_list = pf_df['ticker'].tolist()
+                        selected_stock = st.selectbox("Select Stock to Edit", stock_list, key="manage_select")
+                    
+                        # 2. Get Current Values
+                        current_row = pf_df[pf_df['ticker'] == selected_stock].iloc[0]
+                        cur_qty = int(current_row['quantity'])
+                        cur_price = float(current_row['avg_price'])
+                    
+                        # 3. Edit Form
+                        m1, m2, m3 = st.columns(3)
+                        with m1:
+                            edit_qty = st.number_input("New Quantity", min_value=1, value=cur_qty, key="edit_qty")
+                        with m2:
+                            edit_price = st.number_input("New Price", min_value=0.0, value=cur_price, format="%.2f", key="edit_price")
+                        with m3:
+                            st.write("")
+                            st.write("")
+                            if st.button("Update Position"):
+                                db.update_stock(USER, selected_stock, edit_qty, edit_price)
+                                st.toast(f"Updated {selected_stock}!", icon="🔄")
+                                st.rerun()
+
+                        # 4. Single Delete Button
+                        if st.button(f"🗑️ Remove {selected_stock} Only", type="secondary"):
+                            db.delete_stock(USER, selected_stock)
+                            st.rerun()
+                    else:
+                        st.info("Portfolio is empty.")
+
+                # --- SECTION 3: DISPLAY TABLE ---
+                if not pf_df.empty:
+                    # Rename for UI (We use a copy 'display_df' so we don't break the logic above)
+                    display_df = pf_df.rename(columns={"ticker": "Ticker", "quantity": "Quantity", "avg_price": "Buy Price"})
+                
+                    realtime_prices = {}
+                    unique_tickers = display_df['Ticker'].unique()
+
+                    # Fetch Live Prices
+                    for t in unique_tickers:
+                        try:
+                            stock = yf.Ticker(t)
+                            try:
+                                current_price = stock.fast_info.last_price
+                            except:
+                                hist = stock.history(period="1d")
+                                if not hist.empty:
+                                    current_price = hist['Close'].iloc[-1]
+                                else:
+                                    current_price = 0.0
+                            realtime_prices[t] = float(current_price)
+                        except:
+                            realtime_prices[t] = 0.0
+
+                    # Calculations
+                    display_df['Current Price'] = display_df['Ticker'].map(realtime_prices).fillna(0.0)
+                    display_df['Invested Value'] = display_df['Quantity'] * display_df['Buy Price']
+                    display_df['Current Value'] = display_df['Quantity'] * display_df['Current Price']
+                    display_df['P/L'] = display_df['Current Value'] - display_df['Invested Value']
+                    display_df['P/L %'] = (display_df['P/L'] / display_df['Invested Value']) * 100
+
+                    total_invested = display_df['Invested Value'].sum()
+                    total_current = display_df['Current Value'].sum()
+                    total_pl = display_df['P/L'].sum()
+                
+                    # Metrics
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Total Invested", f"₹{total_invested:,.2f}")
+                    m2.metric("Current Value", f"₹{total_current:,.2f}")
+                    m3.metric("Total P/L", f"₹{total_pl:,.2f}", delta=f"{total_pl:,.2f}")
+
+                    # Table
+                    st.dataframe(display_df.style.format({
+                        "Buy Price": "₹{:.2f}", 
+                        "Current Price": "₹{:.2f}",
+                        "Invested Value": "₹{:.2f}",
+                        "Current Value": "₹{:.2f}",
+                        "P/L": "₹{:.2f}",
+                        "P/L %": "{:.2f}%"
+                    }).map(lambda x: 'color: #00e676' if x > 0 else 'color: #ff1744', subset=['P/L', 'P/L %']),
+                    use_container_width=True)
+                
+                    # --- SECTION 4: CLEAR ALL BUTTON (Restored) ---
+                    st.divider()
+                    if st.button("Clear Entire Portfolio", type="primary"):
+                         db.clear_portfolio(USER)
+                         st.rerun()
+                     
                 else:
                     st.info("Portfolio is empty.")
-
-            # --- SECTION 3: DISPLAY TABLE ---
-            if not pf_df.empty:
-                # Rename for UI (We use a copy 'display_df' so we don't break the logic above)
-                display_df = pf_df.rename(columns={"ticker": "Ticker", "quantity": "Quantity", "avg_price": "Buy Price"})
-                
-                realtime_prices = {}
-                unique_tickers = display_df['Ticker'].unique()
-
-                # Fetch Live Prices
-                for t in unique_tickers:
-                    try:
-                        stock = yf.Ticker(t)
-                        try:
-                            current_price = stock.fast_info.last_price
-                        except:
-                            hist = stock.history(period="1d")
-                            if not hist.empty:
-                                current_price = hist['Close'].iloc[-1]
-                            else:
-                                current_price = 0.0
-                        realtime_prices[t] = float(current_price)
-                    except:
-                        realtime_prices[t] = 0.0
-
-                # Calculations
-                display_df['Current Price'] = display_df['Ticker'].map(realtime_prices).fillna(0.0)
-                display_df['Invested Value'] = display_df['Quantity'] * display_df['Buy Price']
-                display_df['Current Value'] = display_df['Quantity'] * display_df['Current Price']
-                display_df['P/L'] = display_df['Current Value'] - display_df['Invested Value']
-                display_df['P/L %'] = (display_df['P/L'] / display_df['Invested Value']) * 100
-
-                total_invested = display_df['Invested Value'].sum()
-                total_current = display_df['Current Value'].sum()
-                total_pl = display_df['P/L'].sum()
-                
-                # Metrics
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Total Invested", f"₹{total_invested:,.2f}")
-                m2.metric("Current Value", f"₹{total_current:,.2f}")
-                m3.metric("Total P/L", f"₹{total_pl:,.2f}", delta=f"{total_pl:,.2f}")
-
-                # Table
-                st.dataframe(display_df.style.format({
-                    "Buy Price": "₹{:.2f}", 
-                    "Current Price": "₹{:.2f}",
-                    "Invested Value": "₹{:.2f}",
-                    "Current Value": "₹{:.2f}",
-                    "P/L": "₹{:.2f}",
-                    "P/L %": "{:.2f}%"
-                }).map(lambda x: 'color: #00e676' if x > 0 else 'color: #ff1744', subset=['P/L', 'P/L %']),
-                use_container_width=True)
-                
-                # --- SECTION 4: CLEAR ALL BUTTON (Restored) ---
-                st.divider()
-                if st.button("Clear Entire Portfolio", type="primary"):
-                     for t in unique_tickers:
-                         db.delete_stock(t)
-                     st.rerun()
-                     
+        with tab5:
+            st.subheader("👀 My Watchlist")
+            if IS_GUEST:
+                st.info("🔒 Log in or register to keep a personal watchlist. Guests can use every chart, indicator and the AI analyst.")
             else:
-                st.info("Portfolio is empty.")
+            
+                # --- SECTION 1: ADD TO WATCHLIST ---
+                with st.expander("➕ Add to Watchlist", expanded=False):
+                    st.caption("Search & Select Stock to Monitor")
+                
+                    row_w1, row_w2 = st.columns(2)
+                    with row_w1:
+                        wl_search = st.text_input("Search Ticker", placeholder="e.g. INFY", key="wl_add_search")
+                
+                    chosen_wl_ticker = None
+                    with row_w2:
+                        if wl_search:
+                            results = search_tickers(wl_search) 
+                            if results:
+                                selected_label = st.selectbox("Select Stock", options=results.keys(), key="wl_add_select")
+                                chosen_wl_ticker = results[selected_label]
+                            else:
+                                st.warning("No stocks found.")
+                
+                    if chosen_wl_ticker:
+                        if st.button("Add to Watchlist", type="primary"):
+                            db.add_to_watchlist(USER, chosen_wl_ticker)
+                            st.success(f"Added {chosen_wl_ticker} to Watchlist!")
+                            st.rerun()
+
+                # --- SECTION 2: DISPLAY LIVE WATCHLIST ---
+                watchlist_tickers = db.get_watchlist(USER)
+            
+                if not watchlist_tickers:
+                    st.info("Your watchlist is empty. Search and add some stocks above to start tracking them!")
+                else:
+                    st.write("### Live Tracking")
+                
+                    # Fetch quick live data for the grid
+                    watch_data = []
+                    with st.spinner("Fetching live prices..."):
+                        for t in watchlist_tickers:
+                            try:
+                                # Fetch last 2 days to calculate % change
+                                hist = yf.Ticker(t).history(period="2d")
+                                if not hist.empty:
+                                    current_p = hist['Close'].iloc[-1]
+                                    prev_p = hist['Close'].iloc[-2] if len(hist) > 1 else current_p
+                                    pct_change = ((current_p - prev_p) / prev_p) * 100
+                                
+                                    # Use formatting for clean display
+                                    watch_data.append({
+                                        "Ticker": t, 
+                                        "LTP (₹)": f"{current_p:.2f}", 
+                                        "Change %": f"{pct_change:+.2f}%"
+                                    })
+                            except Exception:
+                                watch_data.append({"Ticker": t, "LTP (₹)": "Error", "Change %": "Error"})
+                
+                    # Render the Data Table
+                    if watch_data:
+                        wl_df = pd.DataFrame(watch_data)
+                        # Pandas styling to color-code the % change (Green for positive, Red for negative)
+                        def color_change(val):
+                            if "Error" in str(val): return ''
+                            color = '#00e676' if '+' in str(val) else '#ff1744' if '-' in str(val) else 'white'
+                            return f'color: {color}'
+                    
+                        styled_df = wl_df.style.map(color_change, subset=['Change %'])
+                        st.dataframe(styled_df, use_container_width=True, hide_index=True)
+                
+                    # --- SECTION 3: REMOVE FROM WATCHLIST ---
+                    st.divider()
+                    st.caption("Manage List")
+                    col_rem1, col_rem2 = st.columns([3, 1])
+                    with col_rem1:
+                        stock_to_remove = st.selectbox("Remove a stock", options=watchlist_tickers, key="wl_remove")
+                    with col_rem2:
+                        st.write("") # Spacing to align with selectbox
+                        st.write("")
+                        if st.button("Delete"):
+                            db.remove_from_watchlist(USER, stock_to_remove)
+                            st.warning(f"Removed {stock_to_remove} from Watchlist.")
+                            st.rerun()
 else:
     st.error("Error loading data.")
