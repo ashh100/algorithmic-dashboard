@@ -100,9 +100,9 @@ def search_tickers(query):
 
 # 2. Get Fundamentals (The "Wrapper" with Caching)
 # We keep the name "get_nse_fundamentals" so the rest of your app doesn't break!
-@st.cache_data(ttl=86400)
+# Cached in data_engine: 24h for complete results, 10 min if a data source failed.
 def get_nse_fundamentals(ticker):
-    return data_engine.get_nse_fundamentals(ticker)
+    return data_engine.get_fundamentals_cached(ticker)
 st.markdown("""
 <style>
 /* === HIDE STREAMLIT CHROME === */

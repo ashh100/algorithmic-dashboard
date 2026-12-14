@@ -1,3 +1,4 @@
+import time
 import streamlit as st
 import yfinance as yf
 import pandas as pd
@@ -204,3 +205,35 @@ def get_nse_fundamentals(ticker):
 
     except Exception as e:
         return {"sector": "N/A", "marketCap": 0, "trailingPE": "N/A", "dividendYield": 0.0}
+
+
+# --- FUNDAMENTALS CACHE ---
+# Complete results are kept for a day. Incomplete ones (a data source was blocked or
+# timed out) only for a few minutes, so a temporary failure doesn't stick for 24 hours.
+FUNDAMENTALS_TTL_COMPLETE = 24 * 60 * 60
+FUNDAMENTALS_TTL_INCOMPLETE = 10 * 60
+
+
+def _fundamentals_complete(data):
+    # Dividend yield is not checked: 0% is a real value for companies that pay none.
+    return (data.get("sector") not in (None, "", "N/A")
+            and data.get("trailingPE") not in (None, "", "N/A")
+            and bool(data.get("marketCap")))
+
+
+@st.cache_resource
+def _fundamentals_store():
+    """Process-wide {ticker: (expires_at, data)}, shared by all sessions; cleared on reboot."""
+    return {}
+
+
+def get_fundamentals_cached(ticker, now=None):
+    now = time.time() if now is None else now
+    store = _fundamentals_store()
+    hit = store.get(ticker)
+    if hit and hit[0] > now:
+        return dict(hit[1])
+    data = get_nse_fundamentals(ticker)
+    ttl = FUNDAMENTALS_TTL_COMPLETE if _fundamentals_complete(data) else FUNDAMENTALS_TTL_INCOMPLETE
+    store[ticker] = (now + ttl, data)
+    return dict(data)
