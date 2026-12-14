@@ -39,16 +39,25 @@ def fetch_from_screener(ticker):
                 return None
             
         soup = BeautifulSoup(response.text, "html.parser")
-        
+
+        data = {}
+
+        # Sector: Screener links the company's classification as /market/... with a title
+        # ("Broad Industry", "Industry", sometimes "Sector"/"Broad Sector"). Prefer the broadest.
+        classification = {a.get("title"): a.get_text(strip=True)
+                          for a in soup.select('a[href^="/market/"]') if a.get("title")}
+        for key in ("Broad Sector", "Sector", "Broad Industry", "Industry"):
+            if classification.get(key):
+                data['sector'] = classification[key]
+                break
+
         # Look specifically for the Top Ratios list
         ratios_ul = soup.find("ul", {"id": "top-ratios"})
         
         if not ratios_ul:
             print("❌ Screener: Could not find 'top-ratios' section on page.")
-            return None
-            
-        data = {}
-        
+            return data or None
+
         # Loop through list items
         for li in ratios_ul.find_all("li"):
             name_tag = li.find("span", class_="name")
@@ -148,41 +157,32 @@ def get_nse_fundamentals(ticker):
             if pe is not None:
                 base_data['trailingPE'] = pe
             
+            # dividendYield is always stored as a percent (0.47 means 0.47%).
+            # Yahoo's "dividendYield" is already a percent; "trailingAnnualDividendYield"
+            # is a fraction (0.0047), so it is scaled up.
             dy = info.get("dividendYield")
-            if dy is None:
-                dy = info.get("trailingAnnualDividendYield")
+            if dy is None and info.get("trailingAnnualDividendYield") is not None:
+                dy = info["trailingAnnualDividendYield"] * 100
             if dy is not None:
-                base_data['dividendYield'] = dy
+                base_data['dividendYield'] = float(dy)
 
         except Exception as e:
+            # Yahoo often rate-limits / blocks cloud servers (e.g. Streamlit Cloud)
             print(f"YF Data Error: {e}")
 
-        # NSE Fallback (Your existing sector backup)
-        if base_data['sector'] == "N/A" and not ticker.isdigit():
-            try:
-                from nselib import capital_market
-                data = capital_market.equity_list()
-                row = data[data['SYMBOL'] == symbol]
-                if not row.empty:
-                    for col in row.columns:
-                        if "SECTOR" in col.upper() or "INDUSTRY" in col.upper():
-                            base_data['sector'] = row.iloc[0][col]
-                            break
-            except:
-                pass
-        # --- YOUR EXISTING CODE ENDS HERE ---
-
-        # --- 3. THE NEW "SCREENER" BACKUP BLOCK ---
-        # Only runs if Yahoo failed to get PE or Market Cap (Common for Swiggy/Zomato)
-        # --- 3. THE NEW "SCREENER" BACKUP BLOCK ---
-        # Runs if Yahoo failed to get PE, Market Cap, OR Dividend Yield
-        if (base_data['trailingPE'] == "N/A" or 
-            base_data['marketCap'] == 0 or 
+        # --- 3. SCREENER.IN BACKUP ---
+        # Fills whatever Yahoo could not provide (common on cloud hosts and for new listings)
+        if (base_data['sector'] in (None, "", "N/A") or
+            base_data['trailingPE'] == "N/A" or
+            base_data['marketCap'] == 0 or
             base_data['dividendYield'] == 0.0):
-            
+
             screener_data = fetch_from_screener(symbol)
-            
+
             if screener_data:
+                if screener_data.get('sector') and base_data['sector'] in (None, "", "N/A"):
+                    base_data['sector'] = screener_data['sector']
+
                 # Update Market Cap only if Yahoo missed it
                 if screener_data.get('marketCap') and base_data['marketCap'] == 0: 
                     base_data['marketCap'] = screener_data['marketCap']
@@ -191,10 +191,10 @@ def get_nse_fundamentals(ticker):
                 if screener_data.get('trailingPE') and base_data['trailingPE'] == "N/A": 
                     base_data['trailingPE'] = screener_data['trailingPE']
                 
-                # Update Dividend only if Yahoo missed it (Crucial for your glitch!)
-                if screener_data.get('dividendYield') and base_data['dividendYield'] == 0.0: 
-                    # Divide by 100 to match Yahoo's decimal format (e.g. 1.5 -> 0.015)
-                    base_data['dividendYield'] = screener_data['dividendYield'] / 100
+                # Update Dividend only if Yahoo missed it. Screener shows a percent
+                # (e.g. 0.47), the same unit as base_data, so no conversion.
+                if screener_data.get('dividendYield') and base_data['dividendYield'] == 0.0:
+                    base_data['dividendYield'] = screener_data['dividendYield']
                 
                 # Update Price only if Yahoo missed it
                 if screener_data.get('currentPrice') and base_data['currentPrice'] == 0: 
